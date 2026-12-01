@@ -1,0 +1,9 @@
+{
+  "backends": [
+    {"name": "planner", "type": "local", "preset": "base", "template": "chatml-reasoning", "tokenizer": {"type": "bpe", "vocab_size": 2048}, "seed": 1, "chunk_size": 128},
+    {"name": "executor", "type": "local", "preset": "small", "template": "llama3", "tokenizer": {"type": "bpe", "vocab_size": 320}, "seed": 2, "chunk_size": 128}
+  ],
+  "router": {"type": "rules", "default": "planner", "rules": [{"last_role": "tool", "model": "executor"}]},
+  "scheduler": {"mode": "predict"},
+  "gateway": {"background": true, "serial_warmup": true, "default_max_tokens": 16}
+}

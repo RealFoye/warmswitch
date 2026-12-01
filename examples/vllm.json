@@ -1,0 +1,16 @@
+{
+  "backends": [
+    {"name": "planner", "type": "openai", "base_url": "http://localhost:8001/v1", "model": "Qwen/Qwen3-32B"},
+    {"name": "executor", "type": "openai", "base_url": "http://localhost:8002/v1", "model": "Qwen/Qwen3-4B"}
+  ],
+  "router": {
+    "type": "rules",
+    "default": "planner",
+    "rules": [
+      {"last_role": "tool", "pattern": "^\\s*(\\{|ok|PASSED|FAILED)", "model": "executor"}
+    ]
+  },
+  "decider": {"policy": "honor"},
+  "scheduler": {"mode": "predict", "min_probability": 0.15},
+  "gateway": {"background": true, "serial_warmup": false, "default_max_tokens": 1024}
+}

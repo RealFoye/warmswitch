@@ -1,0 +1,9 @@
+{
+  "backends": [
+    {"name": "planner", "type": "sim", "template": "chatml-reasoning", "b": 4e-4, "c": 2e-5},
+    {"name": "executor", "type": "sim", "template": "llama3", "b": 1e-4, "c": 5e-6}
+  ],
+  "router": {"type": "rules", "default": "planner", "rules": [{"last_role": "tool", "model": "executor"}]},
+  "scheduler": {"mode": "predict"},
+  "gateway": {"background": false}
+}
