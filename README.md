@@ -176,7 +176,7 @@ python benchmarks/bench_trace.py --threads 4               # the table above
 
 ## Chat API
 
-The remote backend forwards tool definitions, tool choice, parallel tool calls, response format and common sampling parameters. Both streaming and non-streaming clients receive tool-call IDs, names and arguments. Send the returned assistant message and matching tool results on the next turn. Streaming chunks identify the serving model. Set `stream_options.include_usage` for a final usage-only chunk. The gateway supports one completion per request.
+The remote backend forwards tool definitions, tool choice, parallel tool calls, response format and common sampling parameters. Both streaming and non-streaming clients receive tool-call IDs, names and arguments. Send the returned assistant message and matching tool results on the next turn. Streaming chunks identify the serving model. Set `stream_options.include_usage` for a final usage-only chunk. The gateway supports one completion per request. The local and simulated backends ignore sampling parameters (`temperature`, `top_p`, `seed`, `stop`, penalties, `logit_bias`) and reject tools, tool choice and response format with a 400.
 
 When embedding a custom synchronous `httpx.Client`, also pass `warm_client_factory`, a callable that creates an `httpx.AsyncClient` using the same endpoint, credentials and transport settings. Supplying only the synchronous client enables serving only. The default backend config sets up both clients. Call `gw.close()` when the gateway is finished.
 

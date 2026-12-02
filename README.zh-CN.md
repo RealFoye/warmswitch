@@ -142,7 +142,7 @@ python benchmarks/bench_trace.py --threads 4               # 上面的结果表
 
 ## 聊天接口
 
-远程后端会转发工具定义、工具选择、并行工具调用、响应格式和常用采样参数。流式和非流式客户端均可获得工具调用的 ID、函数名和参数。下一轮请传回完整的 assistant 消息和对应的工具结果。流式响应标明实际服务模型，设置 `stream_options.include_usage` 可在最后单独收到用量统计。每次请求支持一个候选回复。
+远程后端会转发工具定义、工具选择、并行工具调用、响应格式和常用采样参数。流式和非流式客户端均可获得工具调用的 ID、函数名和参数。下一轮请传回完整的 assistant 消息和对应的工具结果。流式响应标明实际服务模型，设置 `stream_options.include_usage` 可在最后单独收到用量统计。每次请求支持一个候选回复。本地和模拟后端会忽略采样参数（`temperature`、`top_p`、`seed`、`stop`、各类 penalty、`logit_bias`）；如果请求带了工具定义、工具选择或响应格式，返回 400。
 
 进程内注入自定义同步 `httpx.Client` 时，同时传入 `warm_client_factory`，让它创建使用相同端点、凭据和传输配置的 `httpx.AsyncClient`。只注入同步客户端时仅启用推理。默认后端配置会自动建立两类客户端。使用完调用 `gw.close()` 释放资源。
 

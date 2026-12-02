@@ -55,6 +55,21 @@ def test_chat_stream(client):
     assert last["warmswitch"]["model"] == "executor" and "usage" in last
 
 
+def test_sim_backend_ignores_sampling_params(client):
+    msgs = [{"role": "user", "content": "hi"}]
+    r = client.post("/v1/chat/completions", json={"model": "planner", "messages": msgs, "temperature": 0.2,
+                                                  "top_p": 0.9, "seed": 7, "stop": None})
+    assert r.status_code == 200 and r.json()["model"] == "planner"
+    with client.stream("POST", "/v1/chat/completions", json={"model": "auto", "stream": True, "temperature": 0,
+                       "messages": msgs}) as r:
+        assert r.status_code == 200
+        lines = [l for l in r.iter_lines() if l.startswith("data:")]
+    assert lines[-1] == "data: [DONE]"
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]
+    r = client.post("/v1/chat/completions", json={"model": "planner", "messages": msgs, "tools": tools})
+    assert r.status_code == 400 and "tools" in r.json()["detail"]
+
+
 def test_unknown_model(client):
     r = client.post("/v1/chat/completions", json={"model": "nope", "messages": [{"role": "user", "content": "hi"}]})
     assert r.status_code == 404

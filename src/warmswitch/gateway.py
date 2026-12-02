@@ -161,11 +161,13 @@ class WarmSwitch:
         candidates = {requested: self.backends[requested]}
         if model is None and previous is not None and previous != requested:
             candidates[previous] = self.backends[previous]
-        if options and not self.backends[requested].supports_chat_options:
-            raise ChatRequestError(f"backend {requested!r} does not support chat options")
+        # Backends without chat options ignore sampling parameters, but tools and
+        # response formats change the prompt, so those requests must not reach them.
+        if prompt_options and not self.backends[requested].supports_chat_options:
+            raise ChatRequestError(f"backend {requested!r} does not support {sorted(prompt_options)}")
         prompt = {
             m: b.prompt_len(messages, prompt_options=prompt_options) if prompt_options else b.prompt_len(messages)
-            for m, b in candidates.items() if not options or b.supports_chat_options
+            for m, b in candidates.items() if not prompt_options or b.supports_chat_options
         }
         mapped = None
         if self.mapper is not None and not prompt_options and previous and previous != requested:

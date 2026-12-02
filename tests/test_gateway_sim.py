@@ -1,3 +1,5 @@
+import pytest
+
 from warmswitch import RetentionGate, SchedulerConfig, TableMapper, WarmScheduler, WarmSwitch
 from warmswitch.backends.sim import SimBackend
 from warmswitch.prefix import ModelFormat
@@ -5,6 +7,7 @@ from warmswitch.router import RuleRouter
 from warmswitch.templates import get_template
 from warmswitch.tokenization import ByteTokenizer
 from warmswitch.trace import replay, synthetic_trace
+from warmswitch.types import ChatRequestError
 
 
 def make(mode="predict", **kw):
@@ -148,3 +151,16 @@ def test_speculative_template_failure_preserves_served_reply(monkeypatch):
     out = gw.chat([{"role": "user", "content": "hello"}], model="planner")
     assert out.result.text == "ok" and out.warm_jobs == []
     assert gw.stats()["warm"]["errors"] == 1
+
+
+def test_sim_ignores_sampling_options_but_rejects_prompt_options():
+    gw = make("off")
+    msgs = [{"role": "user", "content": "hi"}]
+    sampling = {"temperature": 0.7, "top_p": 0.9, "seed": 1, "stop": ["x"], "presence_penalty": 0.1}
+    o = gw.chat(msgs, model="planner", max_tokens=2, options=sampling)
+    assert o.result.model == "planner" and o.decision.action == "same"
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]
+    with pytest.raises(ChatRequestError, match="tools"):
+        gw.chat(msgs, model="planner", max_tokens=2, options={"tools": tools, "temperature": 0})
+    with pytest.raises(ChatRequestError, match="response_format"):
+        gw.chat(msgs, model="planner", max_tokens=2, options={"response_format": {"type": "json_object"}})
