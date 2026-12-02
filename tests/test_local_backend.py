@@ -79,3 +79,13 @@ def test_gateway_background_warms_other_model():
     new_turn = len(e.fmt.encode(nxt, True)) - len(e.fmt.encode(nxt[:-1], False))
     assert o2.result.prompt_tokens - o2.result.cached_tokens <= new_turn
     gw.close()
+
+
+def test_local_warm_limit_smaller_than_a_chunk():
+    b = backend(chunk=64)
+    target = b.warm_target(CONV)
+    target.max_new_tokens = 13
+    for start in (0, 13):
+        rep = b.warm(target, lambda: False)
+        assert rep.start_cached == start and rep.prefilled_tokens == 13
+        assert b.cached_len(target) == start + 13 and not rep.completed

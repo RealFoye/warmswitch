@@ -19,7 +19,7 @@ import numpy as np
 from .prefix import lcp
 
 
-@dataclass
+@dataclass(eq=False)
 class Entry:
     tokens: np.ndarray
     payload: Any
@@ -64,6 +64,8 @@ class PrefixStore:
         arr = np.asarray(tokens, dtype=np.int64)
         e = Entry(arr, payload, len(arr) * self.bytes_per_token, origin, next(self._clock))
         with self._lock:
+            if e.nbytes > self.budget_bytes:
+                return e  # A single oversized request must not flush the cache.
             # Drop entries fully covered by the new one.
             self._entries = [x for x in self._entries if not (len(x.tokens) <= len(arr) and lcp(x.tokens, arr) == len(x.tokens))]
             self._entries.append(e)

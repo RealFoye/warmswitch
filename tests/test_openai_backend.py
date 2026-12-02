@@ -43,7 +43,8 @@ class FakeServer:
 def make():
     srv = FakeServer()
     client = httpx.Client(base_url="http://fake/v1", transport=httpx.MockTransport(srv))
-    return srv, OpenAICompatBackend("qwen", "http://fake/v1", model="Qwen/Qwen3-8B", client=client)
+    return srv, OpenAICompatBackend("qwen", "http://fake/v1", model="Qwen/Qwen3-8B", client=client,
+                                    warm_client_factory=lambda: httpx.AsyncClient(base_url="http://fake/v1", transport=httpx.MockTransport(srv)))
 
 
 MSGS = [{"role": "system", "content": "s" * 400}, {"role": "user", "content": "go"}]
@@ -82,3 +83,57 @@ def test_warm_skipped_when_already_cached():
     n = len(srv.requests)
     b.warm(b.warm_target(conv), lambda: False)
     assert len(srv.requests) == n
+
+
+def test_remote_jobs_require_an_exact_backend_when_a_hard_cap_is_set():
+    from warmswitch.scheduler import SchedulerConfig, WarmScheduler
+
+    srv, b = make()
+    plan = WarmScheduler(SchedulerConfig(mode="all", max_tokens_per_job=32)).plan
+    assert plan(MSGS, {"qwen": b}, {}) == []
+    assert not srv.requests
+
+
+def test_warm_cancels_pending_http_request_and_does_not_claim_cache():
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    for trigger in ("stop", "deadline", "foreground"):
+        started, aborted, stop = threading.Event(), threading.Event(), threading.Event()
+
+        async def delayed(request):
+            started.set()
+            try:
+                await asyncio.sleep(3)
+                raise AssertionError("warm request ran beyond cancellation")
+            except asyncio.CancelledError:
+                aborted.set()
+                raise
+
+        srv = FakeServer()
+        with httpx.Client(base_url="http://fake/v1", transport=httpx.MockTransport(srv)) as client:
+            b = OpenAICompatBackend("m", "http://fake/v1", client=client,
+                                    warm_client_factory=lambda: httpx.AsyncClient(
+                                        base_url="http://fake/v1", transport=httpx.MockTransport(delayed)))
+            target = b.warm_target(MSGS)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(b.warm, target, stop.is_set, 0.15 if trigger == "deadline" else None)
+                assert started.wait(2)
+                if trigger == "foreground":
+                    b.generate([{"role": "user", "content": "hi"}], 1)
+                elif trigger == "stop":
+                    stop.set()
+                report = pending.result(timeout=2)
+            assert aborted.is_set()
+            assert not report.completed and report.prefilled_tokens == b.cached_len(target) == 0
+            assert b.stats()["reported"]["warm_cancelled"] == 1
+
+
+def test_sync_only_custom_client_keeps_warm_traffic_off_the_network():
+    with httpx.Client(base_url="http://fake/v1", transport=httpx.MockTransport(FakeServer())) as client:
+        b = OpenAICompatBackend("qwen", "http://fake/v1", client=client)
+        assert not b.can_warm
+        assert not b.warm(b.warm_target(MSGS), lambda: False).completed
+        b.close()
+        assert not client.is_closed

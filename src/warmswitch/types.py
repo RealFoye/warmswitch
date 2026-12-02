@@ -8,6 +8,16 @@ from typing import Any
 Message = dict[str, Any]
 """An OpenAI-style chat message: ``{"role": ..., "content": ...}``."""
 
+PROMPT_OPTIONS = {"tools", "tool_choice", "parallel_tool_calls", "response_format"}
+CHAT_OPTIONS = PROMPT_OPTIONS | {
+    "temperature", "top_p", "seed", "stop", "frequency_penalty", "presence_penalty", "logit_bias",
+}
+
+
+class ChatRequestError(ValueError):
+    """Invalid client input to the gateway."""
+
+
 # What the gateway did for one request.
 #   same    the router picked the model that served the previous step
 #   warm    switched to a model whose cache already held most of the prompt
@@ -55,6 +65,20 @@ class GenerationResult:
     ttft_s: float
     total_s: float
     finish_reason: str = "stop"
+    tool_calls: list[dict] = field(default_factory=list)
+    reasoning_content: str | None = None
+    refusal: str | None = None
+
+    @property
+    def assistant_message(self) -> Message:
+        reply = {"role": "assistant", "content": self.text}
+        if self.tool_calls:
+            reply.update(content=self.text or None, tool_calls=self.tool_calls)
+        if self.reasoning_content is not None:
+            reply["reasoning_content"] = self.reasoning_content
+        if self.refusal is not None:
+            reply["refusal"] = self.refusal
+        return reply
 
 
 @dataclass

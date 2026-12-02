@@ -68,3 +68,76 @@ def test_cli_trace_and_replay(tmp_path, capsys):
     assert main(["replay", "--config", str(cfg), "--trace", str(trace), "--max-tokens", "2"]) == 0
     out = capsys.readouterr().out
     assert '"requests": 6' in out
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_tool_calls_survive_gateway_and_warm_the_follow_up(stream):
+    import httpx
+
+    from warmswitch import FixedRouter, SchedulerConfig, WarmScheduler, WarmSwitch
+    from warmswitch.backends.openai_compat import OpenAICompatBackend
+
+    received = []
+    first = {"index": 0, "type": "function", "id": "call_1", "function": {"name": "weather", "arguments": '{"city":'}}
+    second = {"index": 1, "type": "function", "id": "call_2", "function": {"name": "time", "arguments": "{}"}}
+    last = {"index": 0, "function": {"arguments": '"上海"}'}}
+    deltas = [{"role": "assistant"}, {"reasoning_content": "Check both."},
+              {"tool_calls": [first, second]}, {"tool_calls": [last]}]
+    tools = [{"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
+             for name in ("weather", "time")]
+
+    def serve(request):
+        body = json.loads(request.content)
+        received.append(body)
+        usage = {"prompt_tokens": 130, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 0}}
+        if not body.get("stream"):
+            return httpx.Response(200, json={"usage": usage})
+        chunks = [{"choices": [{"index": 0, "delta": d}]} for d in deltas]
+        chunks += [{"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                   {"choices": [], "usage": usage}]
+        return httpx.Response(200, text="".join("data: " + json.dumps(c) + "\n\n" for c in chunks) + "data: [DONE]\n\n")
+
+    with httpx.Client(base_url="http://up/v1", transport=httpx.MockTransport(serve)) as upstream:
+        backend = OpenAICompatBackend("executor", "http://up/v1", client=upstream,
+                                      warm_client_factory=lambda: httpx.AsyncClient(
+                                          base_url="http://up/v1", transport=httpx.MockTransport(serve)))
+        gw = WarmSwitch([backend], router=FixedRouter("executor"), background=False,
+                        scheduler=WarmScheduler(SchedulerConfig(mode="all", min_tokens=1)))
+        msgs = [{"role": "user", "content": "What time is it and what is the weather?"}]
+        options = {"tools": tools, "tool_choice": "required", "parallel_tool_calls": True}
+        with TestClient(create_app(gw)) as client:
+            r = client.post("/v1/chat/completions", json={"model": "auto", "messages": msgs, "stream": stream,
+                            "stream_options": {"include_usage": True}, "temperature": 0, **options})
+            assert r.status_code == 200 and r.headers["x-warmswitch-model"] == "executor"
+            expected_calls = [{k: v for k, v in call.items() if k != "index"} for call in (first, second)]
+            expected_calls[0]["function"] = {"name": "weather", "arguments": '{"city":"上海"}'}
+            if stream:
+                lines = [line[6:] for line in r.iter_lines() if line.startswith("data: ")]
+                assert lines[-1] == "[DONE]"
+                chunks = [json.loads(line) for line in lines[:-1]]
+                assert all(c["model"] == "executor" for c in chunks)
+                assert [c["choices"][0]["delta"] for c in chunks[:-2]] == deltas
+                assert chunks[-2]["choices"][0]["finish_reason"] == "tool_calls"
+                assert chunks[-1]["choices"] == [] and chunks[-1]["usage"]["completion_tokens"] == 20
+            else:
+                choice, = r.json()["choices"]
+                assert choice["finish_reason"] == "tool_calls"
+                assert choice["message"] == {"role": "assistant", "content": None, "tool_calls": expected_calls,
+                                             "reasoning_content": "Check both."}
+            assert received[0]["temperature"] == 0 and all(received[0][k] == v for k, v in options.items())
+            report, = gw.idle("default", 5)
+            assert report.completed
+            warm = received[-1]
+            assert warm["max_tokens"] == 1 and all(warm[k] == v for k, v in options.items())
+            assert warm["messages"][-1]["tool_calls"] == expected_calls
+            assert warm["messages"][-1]["reasoning_content"] == "Check both."
+            nxt = [*warm["messages"], {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}]
+            assert backend.prompt_len(nxt, prompt_options=options)[1] == 130
+            assert backend.prompt_len(nxt, prompt_options={"tools": tools[:1]})[1] == 0
+        gw.close()
+
+
+@pytest.mark.parametrize("extra", [{"max_tokens": 0}, {"max_tokens": -1, "stream": True}, {"n": 2}, {"user": ["s"]}])
+def test_invalid_request_returns_client_error(client, extra):
+    r = client.post("/v1/chat/completions", json={"model": "planner", "messages": [{"role": "user", "content": "hi"}], **extra})
+    assert r.status_code == 400

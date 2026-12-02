@@ -11,6 +11,7 @@ from ..types import GenerationResult, Message, WarmReport
 
 ShouldStop = Callable[[], bool]
 OnToken = Callable[[str], None]
+OnDelta = Callable[[dict], None]
 
 
 @dataclass
@@ -21,6 +22,12 @@ class WarmTarget:
     n_tokens: int
     payload: Any = None  # token ids (local, sim) or messages (remote)
     meta: dict = field(default_factory=dict)
+    max_new_tokens: int | None = None
+
+    def end_position(self, cached: int) -> int:
+        if self.max_new_tokens is None:
+            return self.n_tokens
+        return min(self.n_tokens, cached + self.max_new_tokens)
 
 
 class Backend(abc.ABC):
@@ -28,10 +35,18 @@ class Backend(abc.ABC):
 
     ``cached_len`` and ``prompt_len`` must be cheap: the decider calls them for
     every candidate on every request.
+
+    Backends opting into supports_chat_options accept the prompt_options keyword
+    in warm_target and prompt_len, and options and on_delta in generate.
+    Backends opting into supports_warm_token_limit apply target.end_position
+    to the actual cached length when the job starts.
     """
 
     name: str
     bytes_per_token: int = 0
+    supports_warm_token_limit = False
+    supports_chat_options = False
+    can_warm = True
 
     def __init__(self) -> None:
         self.latency = LatencyModel()
@@ -61,3 +76,6 @@ class Backend(abc.ABC):
 
     def stats(self) -> dict:
         return {}
+
+    def close(self) -> None:
+        """Release resources owned by this backend."""

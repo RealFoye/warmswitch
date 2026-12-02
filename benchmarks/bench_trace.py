@@ -32,6 +32,7 @@ import platform
 import statistics
 import sys
 import time
+from importlib.metadata import version
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -68,6 +69,7 @@ def run_policy(models, policy: str, trace: dict, chunk: int, max_tokens: int, ti
     for b in backends:  # allocator / kernel warm-up, then forget it
         b.generate([{"role": "user", "content": "hello " * 50}], 2)
         b.store.clear()
+        b.prefilled["serve"] = 0
     gw = WarmSwitch(
         backends,
         scheduler=WarmScheduler(SchedulerConfig(mode=POLICIES[policy])),
@@ -88,7 +90,7 @@ def summarize(steps, st) -> dict:
         xs = sorted(xs)
         if not xs:
             return None
-        return {"n": len(xs), "mean_ms": 1000 * statistics.fmean(xs), "p50_ms": 1000 * xs[len(xs) // 2],
+        return {"n": len(xs), "mean_ms": 1000 * statistics.fmean(xs), "p50_ms": 1000 * statistics.median(xs),
                 "p95_ms": 1000 * xs[min(len(xs) - 1, round(0.95 * (len(xs) - 1)))]}
 
     prev, switch, same = None, [], []
@@ -123,6 +125,8 @@ def main() -> None:
     ap.add_argument("--out", default="benchmarks/results")
     ap.add_argument("--table-only", action="store_true", help="re-render the table from <out>/bench_trace.json")
     a = ap.parse_args()
+    if a.steps < 2:
+        ap.error("at least two steps are needed to measure a model switch")
     if a.table_only:
         res = json.loads((Path(a.out) / "bench_trace.json").read_text())
         (Path(a.out) / "bench_trace.md").write_text(table(res))
@@ -133,7 +137,8 @@ def main() -> None:
 
     models = build_models(a.planner, a.executor, a.reviewer or None)
     results = {"config": vars(a), "env": {"python": platform.python_version(), "torch": torch.__version__,
-               "threads": torch.get_num_threads(), "machine": platform.machine()}, "runs": []}
+               "transformers": version("transformers"), "tokenizers": version("tokenizers"),
+               "threads": torch.get_num_threads(), "machine": platform.machine(), "os": platform.system()}, "runs": []}
     for seed in a.seeds:
         trace = synthetic_trace(a.steps, seed=seed, reviewer="reviewer" if a.reviewer else None)
         for policy in POLICIES:
@@ -178,7 +183,6 @@ def table(results: dict) -> str:
         rows.append(f"| {policy} | {statistics.median(sw):.0f} | {statistics.fmean(sw):.0f} | {sw[-1]:.0f} | {statistics.fmean(sm):.0f} | "
                     f"{warm:.0f} | {used:.0f} | {warm + serve:.0f} |")
     seeds = sorted({r["seed"] for r in results["runs"]})
-    n_sw = len(_switch_steps(results["runs"][0]["steps"])[0])
     return ("\n".join(rows) + f"\n\nSwitch steps pooled over seeds {seeds} ({results['config']['steps']} steps per trace); "
             f"token counts are means per trace; CPU, {results['env']['threads']} threads.\n")
 

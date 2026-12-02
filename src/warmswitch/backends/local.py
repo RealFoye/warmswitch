@@ -46,6 +46,8 @@ def random_model(preset: str, vocab_size: int, seed: int = 0, max_positions: int
 
 
 class LocalBackend(Backend):
+    supports_warm_token_limit = True
+
     def __init__(self, name: str, model: Any, fmt: ModelFormat, kv_budget_bytes: int = 2 << 30, chunk_size: int = 256):
         import torch
 
@@ -53,6 +55,8 @@ class LocalBackend(Backend):
         self.name = name
         self.model = model
         self.fmt = fmt
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
         self.chunk_size = chunk_size
         cfg = model.config
         head_dim = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
@@ -64,11 +68,8 @@ class LocalBackend(Backend):
         self._waiting = 0  # serving requests waiting for the lock
         self._epoch = 0  # bumped by every serving request; a warm-up stops when it changes
         self._wlock = threading.Lock()
-        import transformers
-
-        major = int(transformers.__version__.split(".")[0])
         params = inspect.signature(model.forward).parameters
-        self._cache_kw = "cache" if ("cache" in params or major >= 5) else "past_key_values"
+        self._cache_kw = "cache" if "cache" in params and "past_key_values" not in params else "past_key_values"
         self.prefilled = {"serve": 0, "warm": 0}
 
     # -- KV plumbing -----------------------------------------------------------
@@ -95,10 +96,17 @@ class LocalBackend(Backend):
         import torch
 
         cache = self._to_cache(kv)
-        x = torch.tensor([ids], dtype=torch.long)
+        x = torch.tensor([ids], dtype=torch.long, device=self.model.get_input_embeddings().weight.device)
         with torch.inference_mode():
             out = self.model(input_ids=x, use_cache=True, **{self._cache_kw: cache})
-        return out.logits[0, -1], self._from_cache(cache)  # updated in place
+        returned = getattr(out, self._cache_kw, None)
+        state = self._from_cache(cache if returned is None else returned)
+        expected = len(ids) + (kv[0][0].shape[-2] if kv else 0)
+        if len(state) != self.model.config.num_hidden_layers or any(
+            k is None or v is None or k.shape[-2] != expected or v.shape[-2] != expected for k, v in state
+        ):
+            raise ValueError("LocalBackend requires a full-length per-layer KV cache")
+        return out.logits[0, -1], state
 
     def _start(self, ids: list[int], hit: bool) -> tuple[int, Any]:
         entry, n = self.store.lookup(ids, hit=hit)
@@ -125,19 +133,20 @@ class LocalBackend(Backend):
         epoch = self._epoch
         start, kv = self._start(ids, hit=False)
         pos = start
-        while pos < len(ids):
+        limit = target.end_position(start)
+        while pos < limit:
             if should_stop() or self._waiting or self._epoch != epoch:
                 break
             if time_budget_s is not None and time.perf_counter() - t0 >= time_budget_s:
                 break
-            end = min(pos + self.chunk_size, len(ids))
+            end = min(pos + self.chunk_size, limit)
             with self._lock:
-                if self._waiting or self._epoch != epoch:
+                if should_stop() or self._waiting or self._epoch != epoch:
                     break
                 _, kv = self._forward(ids[pos:end], kv)
-            self.prefilled["warm"] += end - pos
-            pos = end
-            self.store.insert(ids[:pos], kv, "warm")
+                self.store.insert(ids[:end], kv, "warm")
+                self.prefilled["warm"] += end - pos
+                pos = end
         return WarmReport(self.name, len(ids), start, pos - start, time.perf_counter() - t0, pos >= len(ids))
 
     def generate(self, messages: list[Message], max_tokens: int, on_token: OnToken | None = None) -> GenerationResult:

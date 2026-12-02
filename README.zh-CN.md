@@ -5,7 +5,7 @@
 一个兼容 OpenAI 接口的多模型路由网关，面向“每一步都可能换模型”的 Agent。
 Agent 在执行工具的空档里，warmswitch 会把当前对话预先填进路由器接下来可能选中的模型，
 等真的切过去时，目标模型的前缀缓存已经是热的，不用把它上次之后的所有内容重新算一遍。
-用的是目标模型自己的 KV，所以输出和冷启动完全一致，没有精度损失。
+每个后端使用自己的模型权重计算并保存这段前缀的 KV。
 
 ```
  第 t 步：planner 回答 ──► Agent 执行工具（加速卡空闲 1–3 秒）──► 第 t+1 步：路由器选中 executor
@@ -22,16 +22,10 @@ Agent 在执行工具的空档里，warmswitch 会把当前对话预先填进路
 
 避免这部分开销有两条路：
 
-* **把 KV 跨模型翻译过去。** 把上一个模型的缓存映射到下一个模型的空间
-  （DroidSpeak、C2C、同家族不同尺寸之间的岭回归映射、vLLM semantic-router 的跨模型 KV 复用 epic）。
-  快，但有损，而且只适用于有人训练过映射的模型对。这个方向已经有不少开源实现，比较拥挤。
-* **在空闲时间里给其他模型预填。** ShadowPrefill（arXiv 2611.13176，2026 年 11 月）表明，
-  在 Agent 调用工具期间预填路由器 *没有* 选中的模型，可以把切换延迟降低 8.5%–21.4%，且不损失精度。
-  论文没有公开代码。
+* **跨模型映射 KV。** 用针对特定模型对的映射转换缓存，精度取决于映射质量。
+* **利用空闲时间预填。** ShadowPrefill 在其评测负载上将模型切换调用延迟降低了 8.5%–21.4%。[ShadowPrefill 论文](https://arxiv.org/abs/2611.13176)
 
-warmswitch 把第二条路做成了一个可以直接接入的网关开源实现，并补上部署时真正需要的几块：
-决定预热 *谁*；保证预填的 token 在不同聊天模板和分词器下确实是下一次请求的前缀；
-真实请求一到就立刻让路；以及每个请求在“不切、预热切、冷切、映射切（插件）”之间做选择。
+warmswitch 在网关层实现推测性预填。Agent 执行工具期间，网关预测哪些后端值得预热，下一次请求仍由调用方或路由器选模型。
 
 ## 工作原理
 
@@ -48,8 +42,9 @@ warmswitch 把第二条路做成了一个可以直接接入的网关开源实现
 低于价格线（`min_probability`）的不预热，下一个请求一到就停。`P(下一个 = m)` 来自带衰减的转移计数
 （全局和每个会话各一份），也可以混入你自己路由器给出的分布。（`scheduler.py`、`predictor.py`）
 
-**3. 抢占。** 预热按块执行（128–256 个 token）。同一后端来了真实请求，会在下一个块边界拿到锁；
-同一会话来了新请求，会取消该会话剩下的预热。已经填进去的部分留在缓存里。（`backends/local.py`、`gateway.py`）
+**3. 抢占。** 本地后端在每个预填块之间检查前台请求，已计算的块可以继续使用。远程后端收到同后端的前台请求、同会话的取消信号，或达到时间预算时，会关闭正在预热的 HTTP 请求。上游推理引擎决定断连后何时释放算力。网关只把已完成的远程预热记入缓存账本。
+
+`scheduler.max_tokens_per_job` 限制本地和模拟后端每次预热实际新算的 token 数，缓存发生驱逐后也生效。默认不设单任务上限。显式设置硬上限时，网关会跳过无法精确计数的远程预热。
 
 **4. 切换决策。** 每个请求，决策器都根据各后端的缓存状态和在线延迟模型
 `t = a + b·n + c·n·ctx/1024`（用每次请求和预热的实测值做递推最小二乘拟合）给各个选项打分：
@@ -79,26 +74,23 @@ warmswitch 把第二条路做成了一个可以直接接入的网关开源实现
 
 | 策略 | 切换首字延迟中位数 (ms) | 切换首字延迟均值 (ms) | 切换首字延迟最大值 (ms) | 同模型首字延迟均值 (ms) | 预热 token | 其中被用到 | prefill 总 token |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| cold | 398 | 586 | 7152 | 211 | 0 | 0 | 25744 |
-| all | 177 | 196 | 493 | 201 | 23454 | 16751 | 32447 |
-| predict | 182 | 315 | 6919 | 200 | 17358 | 14599 | 28502 |
+| cold | 287 | 410 | 4751 | 154 | 0 | 0 | 24878 |
+| all | 89 | 117 | 486 | 165 | 23454 | 16751 | 31581 |
+| predict | 99 | 192 | 3841 | 130 | 17358 | 14599 | 27636 |
 
-三条轨迹共 52 次切换。`predict` 让切换首字延迟的中位数**降低 54%（398 → 182 ms）**，总 prefill 算力多花 11%。
-每次空档预热所有模型（`all`）的中位数差不多，还覆盖了那一次罕见的 reviewer 切换（最差 0.5 秒而不是 6.9 秒），
-但算力多花 26%。`predict` 在第 0 条轨迹的第 22 步时已经学到 reviewer 很少被选中，就没预热它，那次切换是冷切。
-这正是 `min_probability` 控制的取舍。（表中 cold = 不预热，all = 全部预热，predict = warmswitch 默认策略）
+三条轨迹共 52 次模型切换。预测预热让切换首字延迟的中位数从 **287 ms 降到 99 ms**，总预填 token 数增加 11%。预热全部模型比冷切多算 27% 的 token，最慢一次切换为 486 ms。本次使用 macOS arm64、4 个 CPU 线程、PyTorch 2.5.1 和 Transformers 5.5.1。表中 token 数按每条轨迹取均值，已扣除启动时的内核预热。
 
 * **切换首字延迟**统计的是模型和上一步不同的那些步。**同模型首字延迟**用来确认预热没有拖慢其他步。
-* **预热 token** 是额外花掉的 prefill 算力；**其中被用到**是之后在该模型上真正从缓存读到的预热 token。
+* **预热 token** 是额外花掉的 prefill 算力；**其中被用到**按同会话后续命中的缓存位置与预热位置的重叠量估算。
 * 三个模型都是 **随机初始化权重** 的 Llama 架构模型（替身权重；这个环境下载不了模型权重），
   参数量约 2400 万、300 万、2400 万，分词器不同（三套 BPE 词表），聊天模板也不同
   （带 Qwen3 风格思考剥离的 ChatML、Llama 3、ChatML）。延迟取决于形状和 token 数，与权重数值无关，
   所以这些时间是这台 CPU 上该尺寸模型的真实测量；生成的文本是噪声，回放时历史里保留的是轨迹里记录的回复，
   保证每种策略看到的是同一段对话。
 * 换成 GPU 上真实的 8B–70B 模型，绝对数值会差很多；多个模型共用一张卡时，预热还会和其他会话的解码抢资源。
-  这些数字只用来演示机制，不是性能预测。复现：`python benchmarks/bench_trace.py`，逐步原始数据在 `benchmarks/results/`。
+  这些数字只用来演示机制，不是性能预测。复现：`python benchmarks/bench_trace.py --threads 4`，逐步原始数据在 `benchmarks/results/`。
 
-缓存命中是精确的：`tests/test_local_backend.py` 检查了预热命中后的首 token logits 与完整重算一致。
+本地 Llama 测试在数值容差内对比了缓存命中和完整重算时的首个 token 分数。本地后端要求模型的每一层都支持完整长度的 KV 缓存。
 
 ## 快速开始
 
@@ -116,7 +108,7 @@ warmswitch serve --config examples/vllm.json --port 8080
 ```
 
 ```bash
-curl -s localhost:8080/v1/chat/completions -H 'X-Session-Id: task-42' \
+curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -H 'X-Session-Id: task-42' \
   -d '{"model": "auto", "messages": [{"role": "user", "content": "修一下 loader 的测试"}]}' -D -
 # x-warmswitch-action: same | warm | cold | mapped | hold
 # x-warmswitch-cached-tokens: ...
@@ -145,19 +137,14 @@ print(out.decision.action, out.result.cached_tokens, out.result.ttft_s)
 python examples/quickstart.py                              # 模拟后端，秒出结果
 warmswitch trace --steps 24 --out trace.json               # 生成合成 Agent 轨迹
 warmswitch replay --config examples/local-cpu.json --trace trace.json
-python benchmarks/bench_trace.py                           # 上面的结果表
+python benchmarks/bench_trace.py --threads 4               # 上面的结果表
 ```
 
-## 与已有工作的区别
+## 聊天接口
 
-| | 模型之间传递什么 | 是否精确 | 是否需要训练映射 | 开源代码 |
-|---|---|---|---|---|
-| DroidSpeak、C2C、岭回归/学习式 KV 映射、vllm-cross-model-kv | 翻译后的 KV | 否 | 是，每对模型一份 | 有多个 |
-| vLLM semantic-router 跨模型 KV epic（#2976）、vLLM RFC #70410 | 翻译后的 KV，在 vLLM 路由器内部 | 否 | 是 | 进行中 |
-| ShadowPrefill（arXiv 2611.13176） | 不传；未被选中的模型在空闲时预填 | 是 | 否 | 无 |
-| **warmswitch** | 不传；预测可能被选中的模型在空闲时预填，映射作为可选、带门槛的插件 | 是 | 否 | 本仓库 |
+远程后端会转发工具定义、工具选择、并行工具调用、响应格式和常用采样参数。流式和非流式客户端均可获得工具调用的 ID、函数名和参数。下一轮请传回完整的 assistant 消息和对应的工具结果。流式响应标明实际服务模型，设置 `stream_options.include_usage` 可在最后单独收到用量统计。每次请求支持一个候选回复。
 
-warmswitch 本身不实现 KV 映射，`mapping.py` 只定义插件接口，并按你对该模型对实测的保留率设门槛。
+进程内注入自定义同步 `httpx.Client` 时，同时传入 `warm_client_factory`，让它创建使用相同端点、凭据和传输配置的 `httpx.AsyncClient`。只注入同步客户端时仅启用推理。默认后端配置会自动建立两类客户端。使用完调用 `gw.close()` 释放资源。
 
 ## 局限
 

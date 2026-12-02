@@ -6,8 +6,7 @@ An OpenAI-compatible gateway for agents that route each step to a different
 model. While your agent is busy running a tool, warmswitch prefills the
 conversation into the models the router is likely to pick next, so a switch
 lands on a warm prefix cache instead of recomputing everything that happened
-since that model last ran. The cached KV is the target model's own, so the
-output is exactly what a cold run would produce.
+since that model last ran. Each backend computes its own keys and values using its own model weights.
 
 ```
  step t: planner answers ──► agent runs tool (1–3 s of idle accelerators) ──► step t+1: router picks executor
@@ -25,22 +24,10 @@ the part of time-to-first-token that grows with the conversation.
 
 There are two ways to avoid that:
 
-* **Translate KV across models.** Map the previous model's cache into the next
-  model's space (DroidSpeak, C2C, ridge mappings between same-family sizes,
-  vLLM semantic-router's cross-model KV epic). Fast, but lossy, and only for
-  model pairs someone has trained a mapping for. This is a crowded area with
-  several open implementations.
-* **Prefill the other models in idle time.** ShadowPrefill (arXiv 2611.13176,
-  Nov 2026) shows that prefilling the models the router did *not* choose,
-  during the agent's tool calls, cuts switch latency by 8.5–21.4 % with no
-  accuracy cost. The paper has no public code.
+* **Translate KV across models.** A model-pair-specific mapper can transfer cache state. Its accuracy depends on the mapping.
+* **Prefill other models in idle time.** ShadowPrefill reports an 8.5–21.4% reduction in switch-call latency across its evaluated workloads. [ShadowPrefill paper](https://arxiv.org/abs/2611.13176)
 
-warmswitch is an open implementation of the second idea as a drop-in gateway,
-plus the parts a deployment needs around it: deciding *what* to warm, making
-sure the warmed tokens are really a prefix of the next request across
-different chat templates and tokenizers, getting out of the way the moment a
-real request arrives, and choosing per request between not switching, a warm
-switch, a cold switch and (through a plug-in) a mapped switch.
+warmswitch implements speculative prefill at the gateway. It predicts which backend to warm during a tool call and lets the caller or router select the model for the next request.
 
 ## How it works
 
@@ -67,10 +54,9 @@ next request arrives. `P(next = m)` comes from decayed transition counts
 (global and per session) plus an optional distribution from your router.
 (`scheduler.py`, `predictor.py`)
 
-**3. Preemption.** Warm-ups run in chunks (128–256 tokens). A real request
-on the same backend takes the lock at the next chunk boundary, and a new
-request in a session cancels that session's remaining warm-ups. Whatever was
-prefilled stays in the cache. (`backends/local.py`, `gateway.py`)
+**3. Preemption.** The local backend checks for foreground work between prefill chunks and keeps completed chunks. The remote backend closes its warm-up HTTP request when a foreground request reaches that backend, its session cancels it, or its time budget expires. The upstream engine controls how quickly it releases compute after disconnect. Cancelled requests add no entries to the gateway cache ledger.
+
+`scheduler.max_tokens_per_job` limits the number of new tokens a local or simulated job can compute, including after cache eviction. By default no per-job token cap is set. Setting a hard cap skips speculative jobs on remote endpoints, whose tokenizer and cache are opaque.
 
 **4. The switch decision.** For every request the decider scores the options
 from each backend's cache state and an online latency model
@@ -110,23 +96,17 @@ warm every model in every gap, `predict` = the warmswitch default:
 
 | policy | switch TTFT p50 (ms) | switch TTFT mean (ms) | switch TTFT max (ms) | same-model TTFT mean (ms) | warm-up tokens | of which used | total prefill tokens |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| cold | 398 | 586 | 7152 | 211 | 0 | 0 | 25744 |
-| all | 177 | 196 | 493 | 201 | 23454 | 16751 | 32447 |
-| predict | 182 | 315 | 6919 | 200 | 17358 | 14599 | 28502 |
+| cold | 287 | 410 | 4751 | 154 | 0 | 0 | 24878 |
+| all | 89 | 117 | 486 | 165 | 23454 | 16751 | 31581 |
+| predict | 99 | 192 | 3841 | 130 | 17358 | 14599 | 27636 |
 
-52 switch steps over the three traces. With `predict`, the median switch gets
-**54 % faster (398 → 182 ms)** for 11 % more total prefill compute. Warming
-every model in every gap (`all`) is about as fast in the median and also
-covers the one rare reviewer switch (worst case 0.5 s instead of 6.9 s), but
-costs 26 % more compute. `predict` had learned by step 22 of trace 0 that the
-reviewer rarely comes next and skipped it, so that switch was cold. That is the
-trade-off `min_probability` sets.
+Across 52 switches, predictive warming reduced median time to first token from **287 ms to 99 ms** with 11% more prefilled tokens. Warming every model used 27% more tokens than the cold baseline and reduced the slowest switch to 486 ms. These measurements used four CPU threads on macOS arm64 with PyTorch 2.5.1 and Transformers 5.5.1. Token counts are means per trace and exclude the initial kernel warm-up.
 
 * **Switch TTFT** is the time to first token on steps where the model differs
   from the previous step. **Same-model TTFT** checks that warm-ups do not slow
   the other steps down.
 * **Warm-up tokens** is extra prefill compute; **of which used** counts the
-  warmed tokens a later request on that model actually read from cache.
+  estimated overlap between warmed positions and later cache hits in the same session.
 * The three models are Llama-architecture transformers with **random weights**
   (stand-in weights; this environment could not download checkpoints) of
   about 24M, 3M and 24M parameters, with different tokenizers (three BPE
@@ -140,11 +120,10 @@ trade-off `min_probability` sets.
   different, and with several models sharing one GPU, warm-ups compete with
   decoding of other sessions. Treat these numbers as a demonstration of the
   mechanism, not a prediction. Reproduce with
-  `python benchmarks/bench_trace.py`; raw per-step data is in
+  `python benchmarks/bench_trace.py --threads 4`; raw per-step data is in
   `benchmarks/results/`.
 
-Cache hits are exact: `tests/test_local_backend.py` checks that the
-first-token logits after a warm-up hit equal those of a full recompute.
+The local Llama tests compare first-token logits after a cache hit with a full recomputation to a numerical tolerance. The local backend requires a full-length key/value cache for every layer.
 
 ## Quickstart
 
@@ -162,8 +141,8 @@ warmswitch serve --config examples/vllm.json --port 8080
 ```
 
 ```bash
-curl -s localhost:8080/v1/chat/completions -H 'X-Session-Id: task-42' \
-  -d '{"model": "auto", "messages": [{"role": "user", "content": "Fix the loader tests"}]}' -D - 
+curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -H 'X-Session-Id: task-42' \
+  -d '{"model": "auto", "messages": [{"role": "user", "content": "Fix the loader tests"}]}' -D -
 # x-warmswitch-action: same | warm | cold | mapped | hold
 # x-warmswitch-cached-tokens: ...
 ```
@@ -192,20 +171,14 @@ Without a GPU:
 python examples/quickstart.py                              # simulated backends, instant
 warmswitch trace --steps 24 --out trace.json               # synthetic agent trace
 warmswitch replay --config examples/local-cpu.json --trace trace.json
-python benchmarks/bench_trace.py                           # the table above
+python benchmarks/bench_trace.py --threads 4               # the table above
 ```
 
-## Relation to other work
+## Chat API
 
-| | what moves between models | exact | needs a trained mapping | open code |
-|---|---|---|---|---|
-| DroidSpeak, C2C, ridge/learned KV mappings, vllm-cross-model-kv | translated KV | no | yes, per model pair | several |
-| vLLM semantic-router cross-model KV epic (#2976), vLLM RFC #70410 | translated KV, inside vLLM's router | no | yes | in progress |
-| ShadowPrefill (arXiv 2611.13176) | nothing; non-chosen models prefill in idle time | yes | no | no |
-| **warmswitch** | nothing; predicted models prefill in idle time, mapping as an optional gated plug-in | yes | no | this repo |
+The remote backend forwards tool definitions, tool choice, parallel tool calls, response format and common sampling parameters. Both streaming and non-streaming clients receive tool-call IDs, names and arguments. Send the returned assistant message and matching tool results on the next turn. Streaming chunks identify the serving model. Set `stream_options.include_usage` for a final usage-only chunk. The gateway supports one completion per request.
 
-warmswitch does not implement a KV mapping. `mapping.py` defines where one
-plugs in and gates it on the retention you measured for that model pair.
+When embedding a custom synchronous `httpx.Client`, also pass `warm_client_factory`, a callable that creates an `httpx.AsyncClient` using the same endpoint, credentials and transport settings. Supplying only the synchronous client enables serving only. The default backend config sets up both clients. Call `gw.close()` when the gateway is finished.
 
 ## Limitations
 

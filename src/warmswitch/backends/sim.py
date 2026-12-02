@@ -19,6 +19,8 @@ from .base import Backend, OnToken, ShouldStop, WarmTarget
 
 
 class SimBackend(Backend):
+    supports_warm_token_limit = True
+
     def __init__(
         self,
         name: str,
@@ -36,6 +38,8 @@ class SimBackend(Backend):
         self.name = name
         self.fmt = fmt or ModelFormat(get_template("chatml"), ByteTokenizer())
         self.a, self.b, self.c, self.decode_s = a, b, c, decode_s
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
         self.chunk_size = chunk_size
         self.bytes_per_token = bytes_per_token
         self.store = PrefixStore(kv_budget_bytes, bytes_per_token)
@@ -61,8 +65,9 @@ class SimBackend(Backend):
         ids = target.payload
         _, start = self.store.lookup(ids)
         pos, spent = start, 0.0
-        while pos < len(ids) and not should_stop():
-            end = min(pos + self.chunk_size, len(ids))
+        limit = target.end_position(start)
+        while pos < limit and not should_stop():
+            end = min(pos + self.chunk_size, limit)
             dt = self.true_prefill_s(end - pos, end)
             if time_budget_s is not None and spent + dt > time_budget_s:
                 break

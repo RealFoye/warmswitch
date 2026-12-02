@@ -35,7 +35,11 @@ def main(argv: list[str] | None = None) -> int:
         from .config import build
         from .server import create_app
 
-        uvicorn.run(create_app(build(a.config)), host=a.host, port=a.port)
+        gw = build(a.config)
+        try:
+            uvicorn.run(create_app(gw), host=a.host, port=a.port)
+        finally:
+            gw.close()
         return 0
     if a.cmd == "replay":
         from .config import build

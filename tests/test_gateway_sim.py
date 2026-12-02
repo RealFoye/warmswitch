@@ -86,3 +86,65 @@ def test_background_mode_with_sim():
     assert gw.wait_idle(10)
     assert gw.stats()["warm"]["prefilled_tokens"] > 0
     gw.close()
+
+
+def test_explicit_model_cannot_be_held_by_tradeoff():
+    from warmswitch import Decider, DeciderConfig
+
+    gw = make("off", decider=Decider(DeciderConfig(policy="tradeoff", latency_weight=100)))
+    msgs = [{"role": "user", "content": "hello" * 1000}]
+    gw.chat(msgs, model="planner", max_tokens=1)
+    out = gw.chat(msgs, model="executor", max_tokens=1)
+    assert out.result.model == "executor" and out.decision.action == "cold"
+
+
+def test_job_limit_is_enforced_after_eviction_and_on_resume():
+    gw = WarmSwitch([SimBackend("m")], background=False,
+                    scheduler=WarmScheduler(SchedulerConfig(mode="all", max_tokens_per_job=32)))
+    msgs = [{"role": "assistant", "content": "text" * 300}]
+    for expected in (0, 32):
+        job, = gw.schedule_warm("s", msgs)
+        rep, = gw.idle("s", 5)
+        assert job.tokens_left == rep.prefilled_tokens == 32
+        assert rep.start_cached == expected and not rep.completed
+    gw.schedule_warm("s", msgs)
+    gw.backends["m"].store.clear()
+    rep, = gw.idle("s", 5)
+    assert rep.start_cached == 0 and rep.prefilled_tokens == 32
+
+
+def test_delayed_reply_cannot_replace_new_session_state():
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    gw = make("all")
+    started, finish = threading.Event(), threading.Event()
+
+    def pause(_):
+        started.set()
+        assert finish.wait(5)
+
+    msgs = [{"role": "user", "content": "old request"}]
+    with ThreadPoolExecutor(1) as pool:
+        old = pool.submit(gw.chat, msgs, session="s", model="planner", on_token=pause)
+        try:
+            assert started.wait(3)
+            gw.end_session("s")
+            gw.chat([{"role": "user", "content": "new request"}], session="s", model="executor")
+        finally:
+            finish.set()
+        assert old.result().warm_jobs == []
+    assert gw.chat(msgs, session="s", auto_warm=False).result.model == "executor"
+    gw.close()
+
+
+def test_speculative_template_failure_preserves_served_reply(monkeypatch):
+    gw = make("all")
+
+    def reject(messages):
+        raise ValueError("unsupported role in template")
+
+    monkeypatch.setattr(gw.backends["executor"], "warm_target", reject)
+    out = gw.chat([{"role": "user", "content": "hello"}], model="planner")
+    assert out.result.text == "ok" and out.warm_jobs == []
+    assert gw.stats()["warm"]["errors"] == 1
