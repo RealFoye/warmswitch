@@ -10,6 +10,7 @@ router itself provides).
 from __future__ import annotations
 
 import math
+import numbers
 import threading
 from collections import defaultdict
 
@@ -42,7 +43,9 @@ class TransitionPredictor:
         p = {m: v / z if z else 1.0 / len(w) for m, v in w.items()}
         if hint:
             # An external router may also score models not served by this gateway.
-            scores = {m: v for m, v in hint.items() if m in p and math.isfinite(v) and v > 0}
+            # Ignore values that are not usable scores (strings, None, booleans, NaN, inf).
+            scores = {m: v for m, v in hint.items()
+                      if m in p and isinstance(v, numbers.Real) and not isinstance(v, bool) and math.isfinite(v) and v > 0}
             hz = sum(scores.values())
             if hz:
                 p = {m: (1 - hint_weight) * p[m] + hint_weight * scores.get(m, 0.0) / hz for m in p}

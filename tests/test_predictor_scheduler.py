@@ -1,3 +1,5 @@
+import numpy as np
+
 from warmswitch.backends.sim import SimBackend
 from warmswitch.predictor import TransitionPredictor
 from warmswitch.scheduler import SchedulerConfig, WarmScheduler
@@ -46,10 +48,12 @@ def test_scheduler_skips_already_warm_and_oversized():
 def test_hint_only_weights_available_models_and_preserves_probability_mass():
     p = TransitionPredictor(["a", "b"])
     baseline = p.predict("s", None)
-    for hint in ({"offline": 1}, {"a": 0, "b": -1}, {"a": float("nan")}):
+    for hint in ({"offline": 1}, {"a": 0, "b": -1}, {"a": float("nan")}, {"a": float("inf")},
+                 {"a": "high"}, {"a": None}, {"a": True}):
         assert p.predict("s", None, hint=hint) == baseline
     mixed = p.predict("s", None, hint={"offline": 9, "a": 1})
     assert mixed == {"a": 0.75, "b": 0.25}
+    assert p.predict("s", None, hint={"a": np.float64(1), "b": "high"}) == mixed  # numpy scores still count
 
 
 def test_no_prior_or_history_starts_uniform():
