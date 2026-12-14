@@ -15,6 +15,18 @@ since that model last ran. Each backend computes its own keys and values using i
                                  executor (and anyone else likely next)                holds everything but the tool output
 ```
 
+## Try the simulator first
+
+From the repository root, use Python 3.10+ in a virtual environment. After installation the demo runs offline, without a model, API key or GPU.
+
+```bash
+python -m pip install -e .
+warmswitch trace --steps 6 --seed 0 --out demo.json
+warmswitch replay --config examples/sim.json --trace demo.json
+```
+
+Look for `executor warm` on step 1. The final summary should show six requests, three warm switches and zero warm-up errors. These times come from a formula, not a hardware benchmark.
+
 ## Why
 
 Per-step routing is now common in agent stacks: a large model plans, a small
@@ -161,11 +173,15 @@ gw = WarmSwitch([
     OpenAICompatBackend("planner", "http://localhost:8001/v1", model="Qwen/Qwen3-32B"),
     OpenAICompatBackend("executor", "http://localhost:8002/v1", model="Qwen/Qwen3-4B"),
 ])
-out = gw.chat(messages, session="task-42", model="planner")
-print(out.decision.action, out.result.cached_tokens, out.result.ttft_s)
+messages = [{"role": "user", "content": "Fix the loader tests"}]
+try:
+    out = gw.chat(messages, session="task-42", model="planner")
+    print(out.decision.action, out.result.cached_tokens, out.result.ttft_s)
+finally:
+    gw.close()
 ```
 
-Without a GPU:
+For the in-process simulation, or to replay on local CPU models with `.[all]` installed:
 
 ```bash
 python examples/quickstart.py                              # simulated backends, instant
@@ -177,6 +193,8 @@ python benchmarks/bench_trace.py --threads 4               # the table above
 ## Chat API
 
 The remote backend forwards tool definitions, tool choice, parallel tool calls, response format and common sampling parameters. Both streaming and non-streaming clients receive tool-call IDs, names and arguments. Send the returned assistant message and matching tool results on the next turn. Streaming chunks identify the serving model. Set `stream_options.include_usage` for a final usage-only chunk. The gateway supports one completion per request. The local and simulated backends ignore sampling parameters (`temperature`, `top_p`, `seed`, `stop`, penalties, `logit_bias`) and reject tools, tool choice and response format with a 400.
+
+Before the first content or tool delta, upstream 4xx rejections keep their HTTP status; upstream 5xx and protocol errors return 502. After streaming starts, failures arrive as an SSE error followed by `[DONE]`.
 
 When embedding a custom synchronous `httpx.Client`, also pass `warm_client_factory`, a callable that creates an `httpx.AsyncClient` using the same endpoint, credentials and transport settings. Supplying only the synchronous client enables serving only. The default backend config sets up both clients. Call `gw.close()` when the gateway is finished.
 

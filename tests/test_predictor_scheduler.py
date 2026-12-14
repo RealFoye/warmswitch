@@ -41,3 +41,17 @@ def test_scheduler_skips_already_warm_and_oversized():
     assert WarmScheduler().plan(MSGS, {"a": b}, {"a": 1.0}) == []
     small = SimBackend("s", bytes_per_token=1024, kv_budget_bytes=100 * 1024)
     assert WarmScheduler().plan(MSGS, {"s": small}, {"s": 1.0}) == []
+
+
+def test_hint_only_weights_available_models_and_preserves_probability_mass():
+    p = TransitionPredictor(["a", "b"])
+    baseline = p.predict("s", None)
+    for hint in ({"offline": 1}, {"a": 0, "b": -1}, {"a": float("nan")}):
+        assert p.predict("s", None, hint=hint) == baseline
+    mixed = p.predict("s", None, hint={"offline": 9, "a": 1})
+    assert mixed == {"a": 0.75, "b": 0.25}
+
+
+def test_no_prior_or_history_starts_uniform():
+    p = TransitionPredictor(["a", "b"], prior=0)
+    assert p.predict("s", None) == {"a": 0.5, "b": 0.5}

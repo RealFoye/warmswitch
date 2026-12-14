@@ -156,3 +156,82 @@ def test_tool_calls_survive_gateway_and_warm_the_follow_up(stream):
 def test_invalid_request_returns_client_error(client, extra):
     r = client.post("/v1/chat/completions", json={"model": "planner", "messages": [{"role": "user", "content": "hi"}], **extra})
     assert r.status_code == 400
+
+
+@pytest.fixture
+def upstream_client():
+    import httpx
+
+    from warmswitch import WarmSwitch
+    from warmswitch.backends.openai_compat import OpenAICompatBackend
+
+    replies = []
+    transport = httpx.MockTransport(lambda req: replies.pop(0))
+    with httpx.Client(base_url="http://fake/v1", transport=transport) as upstream:
+        gw = WarmSwitch([OpenAICompatBackend("m", "http://fake/v1", client=upstream)], background=False)
+        with TestClient(create_app(gw), raise_server_exceptions=False) as client:
+            def send(status, text, stream=True):
+                replies.append(httpx.Response(status, text=text))
+                return client.post("/v1/chat/completions", json={
+                    "model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": stream,
+                })
+            yield send
+        gw.close()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status, text, expected", [
+    (429, "busy", 429),
+    (503, "unavailable", 502),
+    (200, "data: broken\n\n", 502),
+    (200, 'data: {"choices":"oops"}\n\n', 502),
+    (200, 'data: {"choices":[{"finish_reason":"stop"}],"usage":{"completion_tokens":"oops"}}\n\n', 502),
+    (200, 'data: {"error":{"message":"internal details"}}\n\n', 502),
+])
+def test_upstream_failure_before_first_delta_returns_http_error(upstream_client, stream, status, text, expected):
+    response = upstream_client(status, text, stream)
+    assert response.status_code == expected
+    assert "detail" in response.json() and "internal details" not in response.text
+
+
+def test_stream_preserves_first_delta_and_reports_late_error(upstream_client):
+    response = upstream_client(200, 'data: {"choices":[{"delta":{"content":"first"}}]}\n\ndata: broken\n\n')
+    assert response.status_code == 200
+    lines = [line[6:] for line in response.iter_lines() if line.startswith("data: ")]
+    role, first, error = [json.loads(line) for line in lines[:-1]]
+    assert role["choices"][0]["delta"] == {"role": "assistant"}
+    assert first["choices"][0]["delta"] == {"content": "first"}
+    assert "error" in error and lines[-1] == "[DONE]"
+
+
+def test_stream_handles_completion_without_text(upstream_client):
+    response = upstream_client(200, 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+    assert response.status_code == 200
+    lines = [line[6:] for line in response.iter_lines() if line.startswith("data: ")]
+    assert json.loads(lines[-2])["choices"][0]["finish_reason"] == "stop"
+    assert lines[-1] == "[DONE]"
+
+
+@pytest.mark.parametrize("extra", [
+    {"stream": "false"}, {"n": True}, {"model": []}, {"user": []},
+    {"stream_options": []}, {"stream": True, "stream_options": {"include_usage": "false"}},
+])
+def test_wrong_control_field_types_do_not_trigger_generation(client, extra):
+    response = client.post("/v1/chat/completions", json={
+        "model": "planner", "messages": [{"role": "user", "content": "hi"}], **extra,
+    })
+    assert response.status_code == 400
+    assert client.get("/warmswitch/stats").json()["requests"] == 0
+
+
+def test_replay_closes_gateway_on_invalid_trace(tmp_path, monkeypatch):
+    gw = build(CONFIG)
+    monkeypatch.setattr("warmswitch.config.build", lambda config: gw)
+    bad = tmp_path / "bad.json"
+    bad.write_text("invalid")
+    try:
+        with pytest.raises(json.JSONDecodeError):
+            main(["replay", "--config", "sim", "--trace", str(bad)])
+        assert all(not worker.is_alive() for worker in gw._threads)
+    finally:
+        gw.close()

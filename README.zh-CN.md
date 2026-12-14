@@ -14,6 +14,18 @@ Agent 在执行工具的空档里，warmswitch 会把当前对话预先填进路
                                （以及其他可能被选中的模型）                       除了工具输出都已经有了
 ```
 
+## 先跑一次模拟
+
+在仓库根目录用 Python 3.10 及以上版本的虚拟环境执行。装好依赖后即可离线运行，无需模型、API 密钥或 GPU。
+
+```bash
+python -m pip install -e .
+warmswitch trace --steps 6 --seed 0 --out demo.json
+warmswitch replay --config examples/sim.json --trace demo.json
+```
+
+看编号为 1 的那行，应该出现 `executor warm`。末尾统计应为 6 次请求、3 次热切换、0 次预热错误。这里的延迟来自公式模拟，不是硬件实测。
+
 ## 为什么做这个
 
 按步路由在 Agent 里已经很常见：大模型做规划，小模型执行工具调用，再来一个模型做审查。
@@ -127,11 +139,15 @@ gw = WarmSwitch([
     OpenAICompatBackend("planner", "http://localhost:8001/v1", model="Qwen/Qwen3-32B"),
     OpenAICompatBackend("executor", "http://localhost:8002/v1", model="Qwen/Qwen3-4B"),
 ])
-out = gw.chat(messages, session="task-42", model="planner")
-print(out.decision.action, out.result.cached_tokens, out.result.ttft_s)
+messages = [{"role": "user", "content": "Fix the loader tests"}]
+try:
+    out = gw.chat(messages, session="task-42", model="planner")
+    print(out.decision.action, out.result.cached_tokens, out.result.ttft_s)
+finally:
+    gw.close()
 ```
 
-没有 GPU 时：
+进程内模拟，或安装 `.[all]` 后在本地 CPU 模型上回放：
 
 ```bash
 python examples/quickstart.py                              # 模拟后端，秒出结果
@@ -143,6 +159,8 @@ python benchmarks/bench_trace.py --threads 4               # 上面的结果表
 ## 聊天接口
 
 远程后端会转发工具定义、工具选择、并行工具调用、响应格式和常用采样参数。流式和非流式客户端均可获得工具调用的 ID、函数名和参数。下一轮请传回完整的 assistant 消息和对应的工具结果。流式响应标明实际服务模型，设置 `stream_options.include_usage` 可在最后单独收到用量统计。每次请求支持一个候选回复。本地和模拟后端会忽略采样参数（`temperature`、`top_p`、`seed`、`stop`、各类 penalty、`logit_bias`）；如果请求带了工具定义、工具选择或响应格式，返回 400。
+
+在第一段内容或工具调用发出前，上游返回的 4xx 会保留原状态码，5xx 或上游协议错误会返回 502。流式输出开始后的失败则通过 SSE 错误事件和 `[DONE]` 通知客户端。
 
 进程内注入自定义同步 `httpx.Client` 时，同时传入 `warm_client_factory`，让它创建使用相同端点、凭据和传输配置的 `httpx.AsyncClient`。只注入同步客户端时仅启用推理。默认后端配置会自动建立两类客户端。使用完调用 `gw.close()` 释放资源。
 

@@ -1,6 +1,7 @@
 import json
 
 import httpx
+import pytest
 
 from warmswitch.backends.openai_compat import OpenAICompatBackend
 
@@ -137,3 +138,25 @@ def test_sync_only_custom_client_keeps_warm_traffic_off_the_network():
         assert not b.warm(b.warm_target(MSGS), lambda: False).completed
         b.close()
         assert not client.is_closed
+
+
+@pytest.mark.parametrize("reply", [
+    {"error": {"message": "busy"}},
+    {},
+    {"usage": {"prompt_tokens": -1}},
+    {"usage": {"prompt_tokens": 2, "prompt_tokens_details": {"cached_tokens": 9}}},
+])
+def test_failed_warm_response_does_not_populate_cache(reply):
+    def serve(request):
+        return httpx.Response(200, json=reply)
+
+    transport = httpx.MockTransport(serve)
+    with httpx.Client(base_url="http://fake/v1", transport=transport) as client:
+        backend = OpenAICompatBackend("m", "http://fake/v1", client=client,
+                                     warm_client_factory=lambda: httpx.AsyncClient(
+                                         base_url="http://fake/v1", transport=transport))
+        target = backend.warm_target(MSGS)
+        with pytest.raises(httpx.RemoteProtocolError):
+            backend.warm(target, lambda: False)
+        assert backend.cached_len(target) == 0
+        assert backend.stats()["reported"]["warm_requests"] == 0

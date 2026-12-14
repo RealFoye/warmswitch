@@ -46,11 +46,13 @@ def main(argv: list[str] | None = None) -> int:
         from .trace import load_trace, replay
 
         gw = build(a.config)
-        steps = replay(gw, load_trace(a.trace), max_tokens=a.max_tokens, time_scale=a.time_scale)
-        for st in steps:
-            print(f"{st.index:3d} {st.model:12s} {st.action:6s} prompt={st.prompt_tokens:6d} cached={st.cached_tokens:6d} ttft={st.ttft_s*1000:8.1f}ms")
-        print(json.dumps(gw.stats(), indent=2, default=str))
-        gw.close()
+        try:
+            steps = replay(gw, load_trace(a.trace), max_tokens=a.max_tokens, time_scale=a.time_scale)
+            for st in steps:
+                print(f"{st.index:3d} {st.model:12s} {st.action:6s} prompt={st.prompt_tokens:6d} cached={st.cached_tokens:6d} ttft={st.ttft_s*1000:8.1f}ms")
+            print(json.dumps(gw.stats(), indent=2, default=str))
+        finally:
+            gw.close()
         return 0
     if a.cmd == "trace":
         from .trace import synthetic_trace

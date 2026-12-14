@@ -22,6 +22,27 @@ from ..types import PROMPT_OPTIONS, GenerationResult, Message, WarmReport
 from .base import Backend, OnDelta, OnToken, ShouldStop, WarmTarget
 
 
+def _upstream_object(data: str | bytes) -> dict:
+    """Reject error envelopes even when a proxy returns HTTP 200."""
+    try:
+        payload = json.loads(data)
+    except (ValueError, UnicodeError) as exc:
+        raise httpx.RemoteProtocolError("invalid upstream JSON") from exc
+    if not isinstance(payload, dict) or payload.get("error") is not None:
+        raise httpx.RemoteProtocolError("unexpected upstream response")
+    choices = payload.get("choices")
+    if choices is not None and (not isinstance(choices, list) or any(not isinstance(c, dict) for c in choices)):
+        raise httpx.RemoteProtocolError("invalid upstream choices")
+    usage = payload.get("usage")
+    if usage is not None:
+        if not isinstance(usage, dict):
+            raise httpx.RemoteProtocolError("invalid upstream usage")
+        for name in ("prompt_tokens", "completion_tokens"):
+            if name in usage and (type(usage[name]) is not int or usage[name] < 0):
+                raise httpx.RemoteProtocolError("invalid upstream token counts")
+    return payload
+
+
 def _chain(messages: list[Message], options: dict) -> list[str]:
     """Message-prefix keys within one rendered prompt configuration."""
     # Field order can change the rendered tool definitions and arguments.
@@ -95,8 +116,15 @@ class OpenAICompatBackend(Backend):
         return chars
 
     def _record(self, messages: list[Message], options: dict, usage: dict, estimate: int) -> tuple[int, int]:
-        pt = int(usage.get("prompt_tokens", estimate))
-        hit = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        pt = usage.get("prompt_tokens", estimate)
+        details = usage.get("prompt_tokens_details")
+        if details is not None and not isinstance(details, dict):
+            raise httpx.RemoteProtocolError("invalid upstream token details")
+        hit = (details or {}).get("cached_tokens")
+        if hit is not None:
+            if type(hit) is not int or hit < 0 or ("prompt_tokens" in usage and hit > pt):
+                raise httpx.RemoteProtocolError("invalid upstream cache count")
+            pt = max(pt, hit)  # A local estimate can undershoot an actual reported hit.
         chain = _chain(messages, options)
         with self._lock:
             if chain:
@@ -176,7 +204,11 @@ class OpenAICompatBackend(Backend):
                 self.reported["warm_cancelled"] += 1
             return WarmReport(self.name, target.n_tokens, start, 0, elapsed, False)
         response.raise_for_status()
-        pt, cached = self._record(target.payload, options, response.json().get("usage") or {}, target.n_tokens)
+        payload = _upstream_object(response.content)
+        usage = payload.get("usage") or {}
+        if not payload.get("choices") and "prompt_tokens" not in usage:
+            raise httpx.RemoteProtocolError("missing upstream warm-up result")
+        pt, cached = self._record(target.payload, options, usage, target.n_tokens)
         with self._lock:
             self.reported["warm_requests"] += 1
         return WarmReport(self.name, pt, cached, max(pt - cached, 0), elapsed, True)
@@ -206,9 +238,7 @@ class OpenAICompatBackend(Backend):
                 data = line[5:].strip()
                 if data == "[DONE]":
                     break
-                chunk = json.loads(data)
-                if chunk.get("error"):
-                    raise httpx.RemoteProtocolError(str(chunk["error"]))
+                chunk = _upstream_object(data)
                 if chunk.get("usage"):
                     usage = chunk["usage"]
                 for choice in chunk.get("choices") or []:
@@ -239,7 +269,7 @@ class OpenAICompatBackend(Backend):
         with self._lock:
             self.reported["prompt_tokens"] += pt
             self.reported["cached_tokens"] += cached
-        return GenerationResult(self.name, "".join(parts), pt, cached, int(usage.get("completion_tokens", len(parts))),
+        return GenerationResult(self.name, "".join(parts), pt, cached, usage.get("completion_tokens", len(parts)),
                                 ttft if ttft is not None else total, total, finish,
                                 tool_calls=[calls[i] for i in sorted(calls)],
                                 reasoning_content="".join(reasoning) or None, refusal="".join(refusals) or None)

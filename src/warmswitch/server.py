@@ -31,7 +31,10 @@ def create_app(gw: WarmSwitch):
     app = FastAPI(title="warmswitch")
 
     def _session(req: Request, body: dict) -> str:
-        return req.headers.get("x-session-id") or body.get("user") or "default"
+        user = body.get("user")
+        if user is not None and not isinstance(user, str):
+            raise HTTPException(400, "user must be a string")
+        return req.headers.get("x-session-id") or user or "default"
 
     def _headers(o) -> dict[str, str]:
         d, r = o.decision, o.result
@@ -71,26 +74,32 @@ def create_app(gw: WarmSwitch):
             raise HTTPException(400, "messages must be a non-empty list")
         if any(not isinstance(m, dict) or not isinstance(m.get("role"), str) for m in messages):
             raise HTTPException(400, "each message must be an object with a role")
-        model = body.get("model") or "auto"
-        if not isinstance(model, str):
+        model = body.get("model")
+        if model is not None and not isinstance(model, str):
             raise HTTPException(400, "model must be a string")
+        model = model or "auto"
         if model not in AUTO and model not in gw.backends:
             raise HTTPException(404, f"unknown model {model!r}")
         if model in AUTO and gw.router is None:
             raise HTTPException(400, "no router configured; name a model")
         forced = None if model in AUTO else model
         session = _session(req, body)
-        if not isinstance(session, str):
-            raise HTTPException(400, "session id must be a string")
+        if body.get("stream") is not None and not isinstance(body["stream"], bool):
+            raise HTTPException(400, "stream must be a boolean")
         max_tokens = body.get("max_tokens", body.get("max_completion_tokens"))
         control = {"model", "messages", "max_tokens", "max_completion_tokens", "user", "stream", "stream_options", "n"}
         unknown = body.keys() - CHAT_OPTIONS - control
-        if unknown or body.get("n", 1) != 1:
+        n = body.get("n", 1)
+        if unknown or type(n) is not int or n != 1:
             raise HTTPException(400, f"unsupported fields {sorted(unknown)}" if unknown else "only n=1 is supported")
         options = {k: v for k, v in body.items() if k in CHAT_OPTIONS and v is not None}
-        stream_options = body.get("stream_options") or {}
+        stream_options = body.get("stream_options")
+        if stream_options is None:
+            stream_options = {}
         if not isinstance(stream_options, dict):
             raise HTTPException(400, "stream_options must be an object")
+        if stream_options.get("include_usage") is not None and not isinstance(stream_options["include_usage"], bool):
+            raise HTTPException(400, "stream_options.include_usage must be a boolean")
         cid = "chatcmpl-" + uuid.uuid4().hex[:24]
         created = int(time.time())
 
@@ -142,6 +151,11 @@ def create_app(gw: WarmSwitch):
         kind, decision = await q.get()
         if kind == "err":
             raise http_error(decision)
+        # The routing decision precedes the upstream request. Do not commit
+        # HTTP 200 until there is a delta or a successful empty completion.
+        first = await q.get()
+        if first[0] == "err":
+            raise http_error(first[1])
 
         async def events():
             def chunk(delta: dict, finish=None, extra=None) -> str:
@@ -152,10 +166,11 @@ def create_app(gw: WarmSwitch):
                 return "data: " + json.dumps(c, ensure_ascii=False) + "\n\n"
 
             yield chunk({"role": "assistant"})
+            kind, val = first
             while True:
-                kind, val = await q.get()
                 if kind == "delta":
                     yield chunk(val)
+                    kind, val = await q.get()
                 elif kind == "err":
                     yield "data: " + json.dumps({"error": {"message": http_error(val).detail}}) + "\n\n"
                     break

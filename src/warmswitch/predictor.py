@@ -9,6 +9,7 @@ router itself provides).
 
 from __future__ import annotations
 
+import math
 import threading
 from collections import defaultdict
 
@@ -37,11 +38,14 @@ class TransitionPredictor:
             g = self._global.get(current, {}) if current else {}
             s = self._session.get(session, {}).get(current, {}) if current else {}
             w = {m: self.prior + g.get(m, 0.0) + self.session_weight * s.get(m, 0.0) for m in self.models}
-        z = sum(w.values()) or 1.0
-        p = {m: v / z for m, v in w.items()}
+        z = sum(w.values())
+        p = {m: v / z if z else 1.0 / len(w) for m, v in w.items()}
         if hint:
-            hz = sum(max(v, 0.0) for v in hint.values()) or 1.0
-            p = {m: (1 - hint_weight) * p[m] + hint_weight * max(hint.get(m, 0.0), 0.0) / hz for m in self.models}
+            # An external router may also score models not served by this gateway.
+            scores = {m: v for m, v in hint.items() if m in p and math.isfinite(v) and v > 0}
+            hz = sum(scores.values())
+            if hz:
+                p = {m: (1 - hint_weight) * p[m] + hint_weight * scores.get(m, 0.0) / hz for m in p}
         return p
 
     def forget(self, session: str) -> None:
